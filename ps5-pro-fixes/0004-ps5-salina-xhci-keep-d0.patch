@@ -1,0 +1,30 @@
+PS5: keep the Salina xHCI in D0 (it does not return from runtime D3).
+
+The controller hosts the console's Bluetooth. When it is allowed to suspend at
+runtime and does not come back, the Bluetooth chip is lost until a cold start.
+From the official ps5-linux-patches. Requires the Salina support that
+linux.patch already adds; this is only the two pm_runtime checks.
+
+--- a/drivers/usb/host/xhci-pci.c
++++ b/drivers/usb/host/xhci-pci.c
+@@ -686,7 +686,9 @@
+ 	/* USB-2 and USB-3 roothubs initialized, allow runtime pm suspend */
+ 	pm_runtime_put_noidle(&dev->dev);
+ 
+-	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0)
++	/* The PS5 Salina controller does not return from runtime D3 */
++	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
++	    (xhci->quirks & XHCI_PS5_SALINA_PHY))
+ 		pm_runtime_get(&dev->dev);
+ 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
+ 		pm_runtime_allow(&dev->dev);
+@@ -750,7 +752,8 @@
+ 
+ 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+ 
+-	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0)
++	if (pci_choose_state(dev, PMSG_SUSPEND) == PCI_D0 ||
++	    (xhci->quirks & XHCI_PS5_SALINA_PHY))
+ 		pm_runtime_put(&dev->dev);
+ 	else if (xhci->quirks & XHCI_DEFAULT_PM_RUNTIME_ALLOW)
+ 		pm_runtime_forbid(&dev->dev);

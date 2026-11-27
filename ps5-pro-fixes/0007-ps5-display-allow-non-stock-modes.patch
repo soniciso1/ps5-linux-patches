@@ -1,0 +1,52 @@
+PS5: let non-stock display modes through (75/100 Hz, not just 60).
+
+isHdmiModeValid() rejected every EDID mode that was not one of the stock
+VICs (1080p60/120, 2160p60) or the specific 1440p clocks, because the
+fallback required isManualMode(): an EDID mode carries PHSYNC|PVSYNC, not
+the manual PHSYNC|NVSYNC pattern. The sink's mode list was therefore capped
+at 60 Hz even when its EDID advertised 75 or 100 Hz.
+
+Also: the TMDS ceiling fell back to 165 MHz when the sink reported no HDMI
+VSDB (max_tmds_clock == 0), which rejected most modes outright. Only apply
+the ceiling when the sink actually advertises one.
+
+The 1440p <= 297 MHz converter-timing rule is unchanged.
+
+--- a/drivers/ps5/hdmi.c
++++ b/drivers/ps5/hdmi.c
+@@ -2180,17 +2180,31 @@
+ 	if (!getHdmiExtendedModes())
+ 		return false;
+ 
+-	/* Use the stock 1440p setup up to 297 MHz. */
++	/*
++	 * 1440p up to 297 MHz uses the stock converter timing, which needs the
++	 * manual sync layout.
++	 */
+ 	if (mode->hdisplay == 2560 && mode->vdisplay == 1440 &&
+ 	    mode->clock <= 297000) {
+ 		if (!isManualTiming(mode))
+ 			return false;
+-	} else if (!isManualMode(mode)) {
++	} else if (!isTimingValid(mode)) {
++		/*
++		 * Everything else only has to be a structurally sane timing.
++		 * Requiring isManualMode() here rejected every non-stock EDID
++		 * mode -- 1080p75, 1440p75, 1080p100 -- because an EDID mode
++		 * carries PHSYNC|PVSYNC, not the manual PHSYNC|NVSYNC pattern.
++		 * That capped the mode list at the stock 60 Hz entries.
++		 */
+ 		return false;
+ 	}
+ 
+-	/* Default to 165 MHz when the EDID has no HDMI VSDB. */
+-	if (mode->clock > (info->max_tmds_clock ?: 165000))
++	/*
++	 * Honour the sink's advertised TMDS ceiling, but only when it gave one.
++	 * A sink with no HDMI VSDB reports 0; substituting 165 MHz there
++	 * rejected everything above ~165 MHz, which is most modes.
++	 */
++	if (info->max_tmds_clock && mode->clock > info->max_tmds_clock)
+ 		return false;
+ 
+ 	return mode->clock <= 340000 ||

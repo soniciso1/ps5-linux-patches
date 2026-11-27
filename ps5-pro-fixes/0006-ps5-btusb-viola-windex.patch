@@ -1,0 +1,41 @@
+PS5 Pro: route HCI control URBs to interface 3 (wIndex = 3).
+
+The Pro's MediaTek HCI controller is function 2 on interface 3. alloc_ctrl_urb()
+always sent wIndex = 0, so every HCI command reached the wrong function: the
+firmware download was discarded (HW/SW Version read 0x00000000) and HCI Reset
+never answered (opcode 0x0c03, -110), after which the USB core reset the device
+until it stopped enumerating.
+
+This is the URB-level half of the IF3 routing that rmux's base linux.patch
+carries and ours never had. btusb_mtk_setup() leaves cmdreq_type as
+USB_TYPE_CLASS|RECIP_INTERFACE on this chip, which is what enables the route.
+
+diff --git a/drivers/bluetooth/btusb.c b/drivers/bluetooth/btusb.c
+index 184e95c16..650b9b98f 100644
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -2126,7 +2126,23 @@ static struct urb *alloc_ctrl_urb(struct hci_dev *hdev, struct sk_buff *skb)
+ 
+ 	dr->bRequestType = data->cmdreq_type;
+ 	dr->bRequest     = data->cmdreq;
+-	dr->wIndex       = 0;
++	/*
++	 * PS5 Pro (Viola) 0e8d:3605: the HCI controller is function 2 on
++	 * interface 3, so HCI commands must carry wIndex = 3. Sending them to
++	 * wIndex 0 reaches the wrong function: the firmware download is
++	 * discarded (HW/SW Version reads 0x00000000) and HCI Reset never
++	 * answers (opcode 0x0c03, -110), after which the USB core resets the
++	 * device until it stops enumerating.
++	 *
++	 * btusb_mtk_setup() leaves cmdreq_type as USB_TYPE_CLASS|RECIP_INTERFACE
++	 * on this chip once the WMT function-on has been issued.
++	 */
++	if (data->cmdreq_type == (USB_TYPE_CLASS | USB_RECIP_INTERFACE) &&
++	    le16_to_cpu(data->udev->descriptor.idVendor) == 0x0e8d &&
++	    le16_to_cpu(data->udev->descriptor.idProduct) == 0x3605)
++		dr->wIndex = cpu_to_le16(3);
++	else
++		dr->wIndex = 0;
+ 	dr->wValue       = 0;
+ 	dr->wLength      = __cpu_to_le16(skb->len);
+ 

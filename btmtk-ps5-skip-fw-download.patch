@@ -1,0 +1,37 @@
+--- a/drivers/bluetooth/btmtk.c
++++ b/drivers/bluetooth/btmtk.c
+@@ -1387,6 +1387,26 @@
+ 		btmtk_fw_get_filename(fw_bin_name, sizeof(fw_bin_name), dev_id,
+ 				      fw_version, fw_flavor);
+ 
++		/* PS5: the GameOS may leave the BT core running its own firmware,
++		 * so it is not in download mode and answers the patch download
++		 * with BTMTK_WMT_FUNC_CTRL ("Wrong op received 6 expected 1").
++		 * Ask the WMT semaphore first, as the older-chip path below does,
++		 * and skip the download when the patch is already applied. A
++		 * failed query falls through to the normal download.
++		 */
++		status = BTMTK_WMT_INVALID;
++		wmt_params.op = BTMTK_WMT_SEMAPHORE;
++		wmt_params.flag = 1;
++		wmt_params.dlen = 0;
++		wmt_params.data = NULL;
++		wmt_params.status = &status;
++
++		err = btmtk_usb_hci_wmt_sync(hdev, &wmt_params);
++		if (err == 0 && status == BTMTK_WMT_PATCH_DONE) {
++			bt_dev_info(hdev, "firmware already running, skipping download and enable");
++			goto skip_enable;
++		}
++
+ 		err = btmtk_setup_firmware_79xx(hdev, fw_bin_name,
+ 						btmtk_usb_hci_wmt_sync,
+ 						dev_id);
+@@ -1418,6 +1438,7 @@
+ 			return err;
+ 		}
+ 
++skip_enable:
+ 		hci_set_msft_opcode(hdev, 0xFD30);
+ 		hci_set_aosp_capable(hdev);
+ 

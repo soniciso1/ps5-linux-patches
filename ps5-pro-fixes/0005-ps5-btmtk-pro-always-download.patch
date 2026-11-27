@@ -1,0 +1,56 @@
+PS5 Pro: always download BT firmware; keep the GameOS-firmware shortcut
+for the base PS5 only.
+
+The semaphore shortcut was a local uncommitted hack that never made it into
+a patch. On the Pro the HCI function is on interface 3, so the query hits
+the wrong function, reports PATCH_DONE, and the chip is left without
+firmware: HCI Reset times out (0x0c03, -110) and USB enumeration fails.
+
+diff --git a/drivers/bluetooth/btmtk.c b/drivers/bluetooth/btmtk.c
+index 66b346761..8f6b057ab 100644
+--- a/drivers/bluetooth/btmtk.c
++++ b/drivers/bluetooth/btmtk.c
+@@ -1385,6 +1385,35 @@ int btmtk_usb_setup(struct hci_dev *hdev)
+ 		btmtk_fw_get_filename(fw_bin_name, sizeof(fw_bin_name), dev_id,
+ 				      fw_version, fw_flavor);
+ 
++		/*
++		 * PS5: the GameOS may leave the BT core running its own firmware, so
++		 * it is not in download mode and answers the patch download with
++		 * BTMTK_WMT_FUNC_CTRL ("Wrong op received 6 expected 1"). Ask the WMT
++		 * semaphore first, as the older-chip path does, and skip the download
++		 * when the patch is already applied.
++		 *
++		 * Not on the PS5 Pro (0e8d:3605): its HCI function sits on interface 3,
++		 * so this query reaches the wrong function and reports PATCH_DONE when
++		 * the chip has no usable firmware. The download is then skipped, the
++		 * controller never answers HCI Reset (0x0c03, -110), and the USB core
++		 * resets it until it stops enumerating. The Pro always downloads.
++		 */
++		if (!(le16_to_cpu(btmtk_data->udev->descriptor.idVendor) == 0x0e8d &&
++		      le16_to_cpu(btmtk_data->udev->descriptor.idProduct) == 0x3605)) {
++			status = BTMTK_WMT_INVALID;
++			wmt_params.op = BTMTK_WMT_SEMAPHORE;
++			wmt_params.flag = 1;
++			wmt_params.dlen = 0;
++			wmt_params.data = NULL;
++			wmt_params.status = &status;
++
++			err = btmtk_usb_hci_wmt_sync(hdev, &wmt_params);
++			if (err == 0 && status == BTMTK_WMT_PATCH_DONE) {
++				bt_dev_info(hdev, "firmware already running, skipping download and enable");
++				goto skip_enable;
++			}
++		}
++
+ 		err = btmtk_setup_firmware_79xx(hdev, fw_bin_name,
+ 						btmtk_usb_hci_wmt_sync,
+ 						dev_id);
+@@ -1416,6 +1445,7 @@ int btmtk_usb_setup(struct hci_dev *hdev)
+ 			return err;
+ 		}
+ 
++skip_enable:
+ 		hci_set_msft_opcode(hdev, 0xFD30);
+ 		hci_set_aosp_capable(hdev);
+ 

@@ -1,0 +1,209 @@
+PS5 Pro (Viola) Bluetooth: HCI on interface 3, ACL on bulk OUT 0x0d,
+IF3 routing undone around setup/shutdown, first HCI Reset retried.
+
+--- a/drivers/bluetooth/btusb.c
++++ b/drivers/bluetooth/btusb.c
+@@ -38,6 +38,58 @@
+ 
+ static struct usb_driver btusb_driver;
+ 
++/*
++ * PS5 Pro (Viola) MediaTek Bluetooth 0e8d:3605. The HCI controller is
++ * function 2 on interface 3; ACL data must use bulk OUT 0x0d, because
++ * 0x0b accepts one transfer and then NAKs forever. The base PS5 uses
++ * 0e8d:3603 and is not affected by any of the code below.
++ */
++#define PS5_VIOLA_BT_VID		0x0e8d
++#define PS5_VIOLA_BT_PID		0x3605
++#define PS5_VIOLA_BT_IFNUM		3
++#define PS5_VIOLA_BT_ACL_OUT_EP		0x0d
++#define PS5_VIOLA_RESET_RETRIES		3
++#define PS5_VIOLA_RESET_RETRY_MIN_US	20000
++#define PS5_VIOLA_RESET_RETRY_MAX_US	25000
++#define PS5_VIOLA_RESET_TIMEOUT_MS	500
++
++static bool btusb_is_ps5_viola(struct usb_device *udev)
++{
++	return le16_to_cpu(udev->descriptor.idVendor) == PS5_VIOLA_BT_VID &&
++	       le16_to_cpu(udev->descriptor.idProduct) == PS5_VIOLA_BT_PID;
++}
++
++/*
++ * PS5 Pro: the first HCI Reset after a cold boot times out (-110) because the
++ * controller is still bringing its firmware up. Retry it a few times instead
++ * of failing the whole setup.
++ */
++static int btusb_ps5_viola_wait_ready(struct hci_dev *hdev)
++{
++	struct sk_buff *skb;
++	int attempt;
++	int err;
++
++	for (attempt = 1; attempt <= PS5_VIOLA_RESET_RETRIES; attempt++) {
++		skb = __hci_cmd_sync(hdev, HCI_OP_RESET, 0, NULL,
++				     msecs_to_jiffies(PS5_VIOLA_RESET_TIMEOUT_MS));
++		if (!IS_ERR(skb)) {
++			kfree_skb(skb);
++			return 0;
++		}
++
++		err = PTR_ERR(skb);
++		if (err != -EBUSY && err != -ETIMEDOUT)
++			return err;
++
++		if (attempt < PS5_VIOLA_RESET_RETRIES)
++			usleep_range(PS5_VIOLA_RESET_RETRY_MIN_US,
++				     PS5_VIOLA_RESET_RETRY_MAX_US);
++	}
++
++	return -EBUSY;
++}
++
+ #define BTUSB_IGNORE			BIT(0)
+ #define BTUSB_DIGIANSWER		BIT(1)
+ #define BTUSB_CSR			BIT(2)
+@@ -182,6 +234,11 @@
+ 			 BTUSB_BROKEN_LE_DEFAULT_PHY |
+ 			 BTUSB_NO_AUTOSUSPEND },
+ 
++	/* PS5 Pro (Viola) MediaTek Bluetooth, HCI on interface 3 */
++	{ USB_DEVICE(0x0e8d, 0x3605),
++	  .driver_info = BTUSB_MEDIATEK |
++			 BTUSB_NO_AUTOSUSPEND },
++
+ 	{ }	/* Terminating entry */
+ };
+ 
+@@ -2956,6 +3013,7 @@
+ {
+ 	struct btusb_data *data = hci_get_drvdata(hdev);
+ 	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
++	int err;
+ 
+ 	/* MediaTek WMT vendor cmd requiring below USB resources to
+ 	 * complete the handshake.
+@@ -2966,19 +3024,76 @@
+ 	btmtk_data->ctrl_anchor = &data->ctrl_anchor;
+ 	btmtk_data->reset_sync = btusb_mtk_reset;
+ 
+-	/* Claim ISO data interface and endpoint */
+-	if (!test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
++	/*
++	 * PS5 Pro (Viola): setup runs again on every power on. The WMT handshake
++	 * below must go to wIndex 0 as on the first setup, so undo the IF3 routing
++	 * a previous setup left behind; it is switched back on at the end.
++	 */
++	if (btusb_is_ps5_viola(data->udev))
++		data->cmdreq_type = USB_TYPE_CLASS;
++
++	/* Claim ISO data interface and endpoint. The Pro has no usable ISO
++	 * interface and claiming it breaks the following WMT handshake.
++	 */
++	if (!btusb_is_ps5_viola(data->udev) &&
++	    !test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
+ 		btmtk_data->isopkt_intf = usb_ifnum_to_if(data->udev, MTK_ISO_IFNUM);
+ 		btusb_mtk_claim_iso_intf(data);
+ 	}
+ 
+-	return btmtk_usb_setup(hdev);
++	err = btmtk_usb_setup(hdev);
++	if (err)
++		return err;
++
++	if (btusb_is_ps5_viola(data->udev)) {
++		/* WMT function-on for the HCI function on interface 3 */
++		static const u8 wmt_on_if3[] = {
++			0x6f, 0xfc, 0x06, 0x01, 0x06, 0x02, 0x00, 0x00, 0x01
++		};
++		u8 *buf;
++		int ret;
++
++		buf = kmemdup(wmt_on_if3, sizeof(wmt_on_if3), GFP_KERNEL);
++		if (!buf)
++			return -ENOMEM;
++
++		ret = usb_control_msg(data->udev, usb_sndctrlpipe(data->udev, 0),
++				      0, USB_TYPE_CLASS | USB_RECIP_INTERFACE,
++				      0, PS5_VIOLA_BT_IFNUM,
++				      buf, sizeof(wmt_on_if3),
++				      USB_CTRL_SET_TIMEOUT);
++		kfree(buf);
++
++		if (ret != sizeof(wmt_on_if3)) {
++			err = ret < 0 ? ret : -EIO;
++			bt_dev_err(hdev, "PS5 Pro: IF3 WMT activation failed (%d)",
++				   err);
++			return err;
++		}
++
++		/* Commands and events now belong to the HCI function on IF3 */
++		data->cmdreq_type = USB_TYPE_CLASS | USB_RECIP_INTERFACE;
++
++		err = btusb_ps5_viola_wait_ready(hdev);
++		if (err)
++			bt_dev_warn(hdev, "PS5 Pro: controller not ready (%d)", err);
++	}
++
++	return 0;
+ }
+ 
+ static int btusb_mtk_shutdown(struct hci_dev *hdev)
+ {
++	struct btusb_data *data = hci_get_drvdata(hdev);
+ 	int ret;
+ 
++	/*
++	 * PS5 Pro (Viola): the WMT function-off below belongs to wIndex 0 like
++	 * the handshake in setup; setup re-enables the IF3 routing.
++	 */
++	if (btusb_is_ps5_viola(data->udev))
++		data->cmdreq_type = USB_TYPE_CLASS;
++
+ 	ret = btmtk_usb_shutdown(hdev);
+ 
+ 	/* Release MediaTek iso interface after shutdown */
+@@ -4088,6 +4203,11 @@
+ 
+ 	BT_DBG("intf %p id %p", intf, id);
+ 
++	/* PS5 Pro (Viola): only interface 3 carries the HCI controller */
++	if (btusb_is_ps5_viola(interface_to_usbdev(intf)) &&
++	    intf->cur_altsetting->desc.bInterfaceNumber != PS5_VIOLA_BT_IFNUM)
++		return -ENODEV;
++
+ 	if ((id->driver_info & BTUSB_IFNUM_2) &&
+ 	    (intf->cur_altsetting->desc.bInterfaceNumber != 0) &&
+ 	    (intf->cur_altsetting->desc.bInterfaceNumber != 2))
+@@ -4135,6 +4255,32 @@
+ 	if (err)
+ 		goto err_free_data;
+ 
++	/* PS5 Pro (Viola): ACL data must use the second bulk OUT endpoint */
++	if (btusb_is_ps5_viola(interface_to_usbdev(intf))) {
++		struct usb_host_interface *alt = intf->cur_altsetting;
++		int i;
++
++		for (i = 0; i < alt->desc.bNumEndpoints; i++) {
++			struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
++
++			if (ep->bEndpointAddress == PS5_VIOLA_BT_ACL_OUT_EP &&
++			    usb_endpoint_is_bulk_out(ep)) {
++				data->bulk_tx_ep = ep;
++				break;
++			}
++		}
++
++		if (i == alt->desc.bNumEndpoints) {
++			dev_err(&intf->dev, "PS5 Pro: ACL bulk OUT 0x%02x missing\n",
++				PS5_VIOLA_BT_ACL_OUT_EP);
++			err = -ENODEV;
++			goto err_free_data;
++		}
++
++		dev_info(&intf->dev, "PS5 Pro: ACL bulk OUT 0x%02x selected\n",
++			 PS5_VIOLA_BT_ACL_OUT_EP);
++	}
++
+ 	if (id->driver_info & BTUSB_AMP) {
+ 		data->cmdreq_type = USB_TYPE_CLASS | 0x01;
+ 		data->cmdreq = 0x2b;
